@@ -1,117 +1,150 @@
-from fastapi import APIRouter, Depends, HTTPException
+from concurrent.futures import ThreadPoolExecutor
+import os
+import threading
+import uuid
+from typing import Dict
+
+import pandas as pd
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+
+from ml.pipeline import (
+    evaluate_and_train,
+    get_user_model_path,
+    load_base_dataset,
+    save_model,
+)
 from ml.predict import predict_category, reload_model
 from mongo import feedback_collection
 from routes.auth_routes import get_current_user
-import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score
-import joblib
-import os
 
 router = APIRouter()
 
+_executor = ThreadPoolExecutor(max_workers=1)
+_jobs_lock = threading.Lock()
+_retrain_jobs: Dict[str, dict] = {}
+
+
 class Transaction(BaseModel):
     description: str
+
 
 class Feedback(BaseModel):
     description: str
     category: str
 
-CATEGORY_MAP = {
-    "Restaurants": "Food", "Fast Food": "Food", "Coffee Shops": "Food",
-    "Groceries": "Food", "Food & Dining": "Food", "Alcohol & Bars": "Food",
-    "Gas & Fuel": "Transport", "Auto Insurance": "Transport",
-    "Movies & Dvds": "Entertainment", "Music": "Entertainment", "Entertainment": "Entertainment",
-    "Television": "Subscriptions", "Internet": "Subscriptions", "Mobile Phone": "Subscriptions",
-    "Shopping": "Shopping", "Electronics & Software": "Shopping", "Home Improvement": "Shopping",
-    "Paycheck": "Income", "Credit Card Payment": "Finance",
-    "Mortgage & Rent": "Housing", "Utilities": "Utilities", "Haircut": "Personal Care",
-}
 
 @router.post("/categorize")
-def categorize(transaction: Transaction):
-    category = predict_category(transaction.description)
+def categorize(transaction: Transaction, user_id: str = Depends(get_current_user)):
+    category = predict_category(transaction.description, user_id=user_id)
     return {"description": transaction.description, "category": category}
+
 
 @router.post("/feedback")
 def submit_feedback(feedback: Feedback, user_id: str = Depends(get_current_user)):
     feedback_collection.insert_one({
-        "description": feedback.description.upper(),
-        "category": feedback.category,
-        "user_id": user_id
+        "description": feedback.description.strip().upper(),
+        "category": feedback.category.strip(),
+        "user_id": user_id,
     })
     return {"message": "Feedback recorded"}
 
-@router.post("/retrain")
+
+def _run_retrain_job(job_id: str, user_id: str, feedback_docs: list) -> None:
+    try:
+        df_base, _ = load_base_dataset()
+        df_feedback = pd.DataFrame([
+            {
+                "description": str(f["description"]).strip().upper(),
+                "category": str(f["category"]).strip(),
+            }
+            for f in feedback_docs
+        ])
+        df_combined = (
+            pd.concat([df_base, df_feedback], ignore_index=True)
+            .drop_duplicates()
+        )
+
+        model, metrics = evaluate_and_train(df_combined)
+        user_model_path = get_user_model_path(user_id)
+        save_model(model, user_model_path)
+        reload_model(user_id=user_id)
+
+        message = (
+            f"Personal model retrained on {len(df_combined)} unique examples "
+            f"({len(feedback_docs)} from your feedback). "
+            f"Stratified split accuracy: {metrics['stratified_split_accuracy']}%"
+        )
+        with _jobs_lock:
+            _retrain_jobs[user_id] = {
+                "job_id": job_id,
+                "status": "completed",
+                "message": message,
+                "metrics": {
+                    "samples": metrics["samples"],
+                    "unique_descriptions": metrics["unique_descriptions"],
+                    "stratified_split_accuracy": metrics["stratified_split_accuracy"],
+                    "stratified_cv_mean": metrics["stratified_cv_mean"],
+                    "group_cv_mean": metrics["group_cv_mean"],
+                },
+            }
+    except Exception as exc:
+        with _jobs_lock:
+            _retrain_jobs[user_id] = {
+                "job_id": job_id,
+                "status": "failed",
+                "message": f"Retraining failed: {exc}",
+            }
+
+
+@router.post("/retrain", status_code=status.HTTP_202_ACCEPTED)
 def retrain_model(user_id: str = Depends(get_current_user)):
-    # --- Admin gate ---
-    admin_id = os.environ.get("ADMIN_USER_ID")
-    if admin_id and user_id != admin_id:
-        raise HTTPException(status_code=403, detail="Only the admin can trigger retraining.")
+    admin_id = os.environ.get("ADMIN_USER_ID", "").strip()
+    if not admin_id or user_id != admin_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the configured admin can trigger retraining.",
+        )
 
-    base_path = os.path.dirname(__file__)
-    ml_path = os.path.join(base_path, "..", "ml")
+    with _jobs_lock:
+        current = _retrain_jobs.get(user_id)
+        if current and current.get("status") == "running":
+            return {
+                "status": "running",
+                "job_id": current["job_id"],
+                "message": "A retraining job is already running for your model.",
+            }
 
-    # --- Load same base datasets as train.py (Kaggle Excel + Indian CSV) ---
-    excel_path = os.path.join(ml_path, "data", "personal_transactions_dashboard_ready (2).xlsx")
-    csv_path   = os.path.join(ml_path, "data", "transactions.csv")
-
-    df1 = pd.read_excel(excel_path)
-    df1 = df1[["Description", "Category"]].dropna()
-    df1.columns = ["description", "category"]
-    df1["category"] = df1["category"].map(CATEGORY_MAP).fillna(df1["category"])
-
-    df2 = pd.read_csv(csv_path)
-
-    df_base = pd.concat([df1, df2], ignore_index=True)
-    df_base["description"] = df_base["description"].str.upper()
-
-    # --- Only use the requesting user's own feedback, not all users' ---
     feedback_docs = list(feedback_collection.find({"user_id": user_id}))
     if len(feedback_docs) < 5:
         return {
+            "status": "skipped",
             "message": (
                 f"Not enough feedback yet ({len(feedback_docs)}/5 minimum). "
                 "Correct more transaction categories first."
-            )
+            ),
         }
 
-    df_feedback = pd.DataFrame([
-        {"description": f["description"], "category": f["category"]}
-        for f in feedback_docs
-    ])
-    df_combined = (
-        pd.concat([df_base, df_feedback], ignore_index=True)
-        .drop_duplicates()
-    )
+    job_id = str(uuid.uuid4())
+    with _jobs_lock:
+        _retrain_jobs[user_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "message": "Retraining personal model in background.",
+        }
 
-    X = df_combined["description"]
-    y = df_combined["category"]
-
-    # --- 80/20 split so accuracy is verifiable ---
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42
-    )
-
-    model = Pipeline([
-        ("tfidf", TfidfVectorizer(ngram_range=(1, 2), lowercase=True)),
-        ("clf",   LogisticRegression(max_iter=1000)),
-    ])
-    model.fit(X_train, y_train)
-    accuracy = round(accuracy_score(y_test, model.predict(X_test)) * 100, 1)
-
-    model_path = os.path.join(ml_path, "model.pkl")
-    joblib.dump(model, model_path)
-    reload_model()
-
+    _executor.submit(_run_retrain_job, job_id, user_id, feedback_docs)
     return {
-        "message": (
-            f"Model retrained on {len(df_combined)} examples "
-            f"({len(feedback_docs)} from your feedback). "
-            f"Test accuracy: {accuracy}%"
-        )
+        "status": "queued",
+        "job_id": job_id,
+        "message": "Retraining started in background for your personal model.",
     }
+
+
+@router.get("/retrain/status")
+def retrain_status(user_id: str = Depends(get_current_user)):
+    with _jobs_lock:
+        job = _retrain_jobs.get(user_id)
+    if not job:
+        return {"status": "idle", "message": "No retraining job has been run in this session."}
+    return job

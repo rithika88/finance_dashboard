@@ -1,56 +1,42 @@
-import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report
-import joblib
 import os
+import sys
 
-# Load real dataset
-df1 = pd.read_excel(os.path.join(os.path.dirname(__file__), 'data/personal_transactions_dashboard_ready (2).xlsx'))
-df1 = df1[['Description', 'Category']].dropna()
-df1.columns = ['description', 'category']
+# Ensure backend/ is importable when invoked as `python ml/train.py`
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-# Map categories to simpler names
-category_map = {
-    'Restaurants': 'Food', 'Fast Food': 'Food', 'Coffee Shops': 'Food',
-    'Groceries': 'Food', 'Food & Dining': 'Food', 'Alcohol & Bars': 'Food',
-    'Gas & Fuel': 'Transport', 'Auto Insurance': 'Transport',
-    'Movies & Dvds': 'Entertainment', 'Music': 'Entertainment', 'Entertainment': 'Entertainment',
-    'Television': 'Subscriptions', 'Internet': 'Subscriptions', 'Mobile Phone': 'Subscriptions',
-    'Shopping': 'Shopping', 'Electronics & Software': 'Shopping', 'Home Improvement': 'Shopping',
-    'Paycheck': 'Income', 'Credit Card Payment': 'Finance',
-    'Mortgage & Rent': 'Housing', 'Utilities': 'Utilities', 'Haircut': 'Personal Care',
-}
-df1['category'] = df1['category'].map(category_map).fillna(df1['category'])
+from ml.pipeline import BASE_MODEL_PATH, evaluate_and_train, load_base_dataset, save_model
 
-# Load our Indian transactions dataset
-df2 = pd.read_csv(os.path.join(os.path.dirname(__file__), 'data/transactions.csv'))
 
-# Combine both
-df = pd.concat([df1, df2], ignore_index=True)
-df['description'] = df['description'].str.upper()
+def main():
+    df, meta = load_base_dataset()
+    print(
+        f"Loaded {meta['total_rows']} samples "
+        f"(excel={meta['excel_rows']}, csv={meta['csv_rows']}, "
+        f"unique descriptions={meta['unique_descriptions']})"
+    )
+    if not meta["excel_loaded"]:
+        print("⚠️  Excel dataset missing; trained on transactions.csv only. Run ml/download_data.py for full dataset.")
 
-print(f"Total samples: {len(df)}")
-print(f"Categories: {df['category'].unique()}")
+    model, metrics = evaluate_and_train(df)
+    print(f"Categories ({len(metrics['categories'])}): {metrics['categories']}")
+    print("\n=== Stratified 80/20 Evaluation ===")
+    print(f"Stratified split accuracy: {metrics['stratified_split_accuracy']}%")
+    print(metrics["classification_report"])
 
-X = df['description']
-y = df['category']
+    if metrics["stratified_cv_mean"] is not None:
+        print(
+            f"5-Fold Stratified CV: {metrics['stratified_cv_mean']}% "
+            f"(±{metrics['stratified_cv_std']}%)"
+        )
+    if metrics["group_cv_mean"] is not None:
+        print(
+            f"5-Fold GroupKFold (unseen descriptions): {metrics['group_cv_mean']}% "
+            f"(±{metrics['group_cv_std']}%)"
+        )
 
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    saved_path = save_model(model, BASE_MODEL_PATH)
+    print(f"✅ Model saved to {saved_path}")
 
-model = Pipeline([
-    ('tfidf', TfidfVectorizer(ngram_range=(1, 2), lowercase=True)),
-    ('clf', LogisticRegression(max_iter=1000))
-])
 
-model.fit(X_train, y_train)
-
-print("\n=== Model Evaluation ===")
-y_pred = model.predict(X_test)
-print(classification_report(y_test, y_pred, zero_division=0))
-
-model_path = os.path.join(os.path.dirname(__file__), 'model.pkl')
-joblib.dump(model, model_path)
-print(f"✅ Model saved to {model_path}")
+if __name__ == "__main__":
+    main()

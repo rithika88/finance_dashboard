@@ -15,6 +15,7 @@ __pycache__/
 backend/ml/data/*.xlsx
 backend/ml/data/*.csv
 !backend/ml/data/transactions.csv
+backend/ml/models/*.pkl
 
 # Editor
 .vscode/

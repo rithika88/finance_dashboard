@@ -1,32 +1,66 @@
-import axios from "axios";
-
-const API_URL = "http://localhost:8000/api";
-
-const authHeader = () => {
-  const token = localStorage.getItem("token");
-  return { headers: { Authorization: `Bearer ${token}` } };
-};
+import apiClient from "./apiClient";
 
 export const getTransactions = () =>
-  axios.get(`${API_URL}/transactions`, authHeader()).then(res => res.data);
+  apiClient.get("/transactions").then((res) => res.data);
 
 export const createTransaction = (transaction) =>
-  axios.post(`${API_URL}/transactions`, transaction, authHeader()).then(res => res.data);
+  apiClient.post("/transactions", transaction).then((res) => res.data);
 
 export const updateTransaction = (id, transaction) =>
-  axios.put(`${API_URL}/transactions/${id}`, transaction, authHeader()).then(res => res.data);
+  apiClient.put(`/transactions/${id}`, transaction).then((res) => res.data);
 
 export const deleteTransaction = (id) =>
-  axios.delete(`${API_URL}/transactions/${id}`, authHeader());
+  apiClient.delete(`/transactions/${id}`);
 
 export const getInsights = () =>
-  axios.get(`${API_URL}/insights`, authHeader()).then(res => res.data);
+  apiClient.get("/insights").then((res) => res.data);
 
 export const getAnalyticsInsights = () =>
-  axios.get(`${API_URL}/insights/analytics`, authHeader()).then(res => res.data);
+  apiClient.get("/insights/analytics").then((res) => res.data);
 
 export const categorizeDescription = (description) =>
-  axios.post(`${API_URL}/categorize`, { description }).then(res => res.data);
+  apiClient.post("/categorize", { description }).then((res) => res.data);
 
 export const submitFeedback = (description, category) =>
-  axios.post(`${API_URL}/feedback`, { description, category }, authHeader());
+  apiClient.post("/feedback", { description, category });
+
+// Statement upload & parsing
+export const uploadStatement = (file) => {
+  const formData = new FormData();
+  formData.append("file", file);
+  return apiClient.post("/upload", formData).then((res) => res.data);
+};
+
+export const parseStatement = (file, dateCol, descCol, amountCol) => {
+  const formData = new FormData();
+  formData.append("file", file);
+  return apiClient
+    .post(
+      `/parse?date_col=${encodeURIComponent(dateCol)}&desc_col=${encodeURIComponent(descCol)}&amount_col=${encodeURIComponent(amountCol)}`,
+      formData
+    )
+    .then((res) => res.data);
+};
+
+// Export transactions to a clean downloadable CSV file
+export const exportTransactionsToCsv = (transactions, filename = "moneta_transactions.csv") => {
+  if (!transactions || transactions.length === 0) return;
+  const headers = ["ID", "Date", "Description", "Category", "Amount", "Type"];
+  const rows = transactions.map((t) => [
+    t.id || "",
+    t.date || "",
+    `"${(t.description || "").replace(/"/g, '""')}"`,
+    t.category || "Other",
+    t.amount,
+    t.amount >= 0 ? "Income" : "Expense",
+  ]);
+
+  const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");
+  const encodedUri = encodeURI(csvContent);
+  const link = document.createElement("a");
+  link.setAttribute("href", encodedUri);
+  link.setAttribute("download", filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+};
