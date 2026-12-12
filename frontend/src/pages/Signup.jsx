@@ -143,7 +143,7 @@ function Signup({ setUser }) {
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Ritu Sharma"
+                  placeholder="e.g. Abc"
                   required
                   className="field pl-10"
                 />

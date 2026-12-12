@@ -30,7 +30,7 @@ function Login({ setUser }) {
   };
 
   const fillDemoAccount = () => {
-    setEmail("ritu@example.com");
+    setEmail("abc@example.com");
     setPassword("password123");
     showToast("Filled demo credentials", "info");
   };
@@ -213,7 +213,7 @@ function Login({ setUser }) {
               className="text-xs font-medium py-1.5 px-3 rounded-lg border hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
               style={{ borderColor: "var(--hairline)", color: "var(--brass-strong)" }}
             >
-              Fill Demo Account (Ritu)
+              Fill Demo Account (Abc)
             </button>
           </div>
 

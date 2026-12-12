@@ -57,4 +57,4 @@ for i in range(80):
     })
 
 result = transactions_collection.insert_many(transactions)
-print(f"Inserted {len(result.inserted_ids)} transactions for Ritu!")
+print(f"Inserted {len(result.inserted_ids)} transactions for demo user!")
